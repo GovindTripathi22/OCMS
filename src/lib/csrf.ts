@@ -1,9 +1,19 @@
 import { NextResponse } from "next/server";
 import { createErrorResponse } from "@/lib/validation";
 
+function readCookieValue(cookieHeader: string, cookieName: string): string | null {
+    const match = cookieHeader
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith(`${cookieName}=`));
+    return match ? match.slice(cookieName.length + 1) : null;
+}
+
 /**
- * Validates request Origin / Referer for state-changing mutation routes.
- * Prevents CSRF and unauthorized cross-origin mutations.
+ * Validates request Origin / Referer (and optional double-submit CSRF token)
+ * for state-changing mutation routes.
+ *
+ * In production, mutations with neither Origin nor Referer are rejected.
  */
 export function validateMutationOrigin(req: Request): NextResponse | null {
     const method = req.method.toUpperCase();
@@ -62,6 +72,23 @@ export function validateMutationOrigin(req: Request): NextResponse | null {
             }
         } catch {
             return createErrorResponse("CSRF_REJECTED", "Invalid request referer header", 403);
+        }
+    } else if (process.env.NODE_ENV === "production") {
+        // Reject header-less mutations in production to prevent CSRF via header-stripping proxies/webviews
+        return createErrorResponse(
+            "CSRF_REJECTED",
+            "Missing Origin or Referer header on state-changing request",
+            403
+        );
+    }
+
+    // Defence in depth: if a double-submit CSRF cookie is present, require matching header
+    const cookieHeader = req.headers.get("cookie") || "";
+    const csrfCookie = readCookieValue(cookieHeader, "ocms-csrf-token");
+    if (csrfCookie) {
+        const csrfHeader = req.headers.get("x-csrf-token");
+        if (!csrfHeader || csrfHeader !== csrfCookie) {
+            return createErrorResponse("CSRF_REJECTED", "Invalid CSRF token", 403);
         }
     }
 

@@ -92,6 +92,28 @@ export function validateHexColor(color: unknown): boolean {
 }
 
 /**
+ * Sanitizes a URL string before interpolating it into a CSS `url(...)` value.
+ * Rejects dangerous protocols (`javascript:`, `vbscript:`, `data:text/html`) and
+ * strips/escapes characters that could break out of `url(...)` (`"`, `'`, `(`, `)`, `\`, `\r`, `\n`).
+ */
+export function sanitizeCssUrlValue(rawUrl: string): string {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    const trimmed = rawUrl.trim();
+    const lower = trimmed.replace(/[\s\0]+/g, "").toLowerCase();
+    if (
+        lower.startsWith("javascript:") ||
+        lower.startsWith("vbscript:") ||
+        lower.startsWith("data:text/html")
+    ) {
+        return "about:blank";
+    }
+    return trimmed.replace(/["'()\\\r\n;]/g, (ch) => {
+        if (ch === "\r" || ch === "\n") return "";
+        return `\\${ch}`;
+    });
+}
+
+/**
  * Ensures that a target path resolves strictly inside the root directory.
  * Defends against `../`, `..\\`, encoded characters, absolute paths, Windows drive escapes.
  */

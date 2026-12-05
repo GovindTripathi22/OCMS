@@ -119,6 +119,16 @@ describe("Route Integration Tests", () => {
             const res = await publishPost(req);
             expect(res.status).toBe(401);
         });
+
+        it("returns 403 when Origin header mismatches host (CSRF protection)", async () => {
+            const req = createMockRequest(
+                "http://localhost:3000/api/publish-changes",
+                { projectId: "proj-1", changes: [] },
+                { origin: "https://evil.example.com", host: "localhost:3000" }
+            );
+            const res = await publishPost(req);
+            expect(res.status).toBe(403);
+        });
     });
 
     describe("POST /api/theme-colors", () => {

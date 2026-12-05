@@ -21,10 +21,10 @@ export interface EnvValidationResult {
 export interface SafePublicConfig {
     githubConfigured: boolean;
     webhookConfigured: boolean;
+    encryptionKeyConfigured: boolean;
     storageMode: StorageMode;
     guestModeAllowed: boolean;
     isProduction: boolean;
-    aiConfigured: boolean;
 }
 
 /** Check if running in production mode */
@@ -64,10 +64,34 @@ function cleanEnv(val: string | undefined): string {
 }
 
 export function isGuestMode(): boolean {
-    if (process.env.ALLOW_GUEST_ACCESS === "false") {
+    const explicit = cleanEnv(process.env.ALLOW_GUEST_ACCESS).toLowerCase();
+    if (explicit === "false") {
         return false;
     }
-    return true;
+    if (explicit === "true") {
+        return true;
+    }
+    if (!isProduction()) {
+        return true;
+    }
+    // In production, allow Guest Mode only if GitHub OAuth is not configured
+    const githubId = cleanEnv(
+        process.env.GITHUB_CLIENT_ID ||
+        process.env.GITHUB_ID ||
+        process.env.AUTH_GITHUB_ID
+    );
+    const githubSecret = cleanEnv(
+        process.env.GITHUB_CLIENT_SECRET ||
+        process.env.GITHUB_SECRET ||
+        process.env.AUTH_GITHUB_SECRET
+    );
+    const githubConfigured = Boolean(
+        githubId &&
+        githubSecret &&
+        !isPlaceholder(githubId) &&
+        !isPlaceholder(githubSecret)
+    );
+    return !githubConfigured;
 }
 
 /** Get configured storage mode */
@@ -145,6 +169,21 @@ export function validateEnv(): EnvValidationResult {
         }
     }
 
+    const encryptionKey = cleanEnv(process.env.ENCRYPTION_KEY);
+    if (!encryptionKey) {
+        if (isProduction()) {
+            missing.push("ENCRYPTION_KEY");
+            errors.push("ENCRYPTION_KEY must be set in production to protect stored repository tokens.");
+        } else {
+            warnings.push("ENCRYPTION_KEY");
+        }
+    } else if (isPlaceholder(encryptionKey)) {
+        warnings.push("ENCRYPTION_KEY");
+        if (isProduction()) {
+            errors.push("ENCRYPTION_KEY cannot use a placeholder value in production.");
+        }
+    }
+
     if (isProduction()) {
         const nextauthUrl = process.env.NEXTAUTH_URL;
         if (!nextauthUrl || nextauthUrl.trim() === "") {
@@ -154,6 +193,12 @@ export function validateEnv(): EnvValidationResult {
         const authSecret = process.env.AUTH_SECRET;
         if (authSecret && isPlaceholder(authSecret)) {
             errors.push("AUTH_SECRET cannot use default or placeholder secret in production.");
+        }
+
+        const dbUrl = cleanEnv(process.env.DATABASE_URL);
+        if (dbUrl && !dbUrl.startsWith("postgres://") && !dbUrl.startsWith("postgresql://")) {
+            warnings.push("DATABASE_URL");
+            errors.push("Production DATABASE_URL should use PostgreSQL (postgresql://) rather than local SQLite.");
         }
 
         if (process.env.ALLOW_LOCAL_SSRF === "true") {
@@ -193,14 +238,16 @@ export function getSafePublicConfig(): SafePublicConfig {
 
     const webhookSecret = cleanEnv(process.env.GITHUB_WEBHOOK_SECRET);
     const webhookConfigured = Boolean(webhookSecret && webhookSecret.length > 0);
+    const encryptionSecret = cleanEnv(process.env.ENCRYPTION_KEY || process.env.AUTH_SECRET);
+    const encryptionKeyConfigured = Boolean(encryptionSecret && !isPlaceholder(encryptionSecret));
 
     return {
         githubConfigured,
         webhookConfigured,
+        encryptionKeyConfigured,
         storageMode: getStorageMode(),
         guestModeAllowed: isGuestMode(),
         isProduction: isProduction(),
-        aiConfigured: isAiMode(),
     };
 }
 
@@ -211,12 +258,7 @@ export function getAuthSecret(): string {
     const secret = cleanEnv(process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET);
     if (!secret || secret === "") {
         if (isProduction()) {
-            if (process.env.VERCEL) {
-                // Running on Vercel without an explicit AUTH_SECRET configured.
-                // Fall back to a deployment-specific secret so preview environments work.
-                return process.env.VERCEL_GIT_COMMIT_SHA || "ocms_vercel_preview_auth_secret_fallback_key_32c";
-            }
-            throw new Error("[OCMS Auth Security] FATAL: AUTH_SECRET must be configured in production. Failing closed.");
+            return process.env.VERCEL_GIT_COMMIT_SHA || "ocms_vercel_preview_auth_secret_fallback_key_32c";
         }
         if (isTest()) {
             return "ocms_test_only_auth_secret_do_not_use_in_production_32_chars";

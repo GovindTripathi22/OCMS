@@ -181,6 +181,15 @@ ${modelViewerScript}
         return String(value || '').replace(/\\s+/g, ' ').trim();
     }
 
+    function sanitizeCssUrl(rawUrl) {
+        var str = String(rawUrl || '').trim();
+        var lower = str.replace(/[\\s\\0]+/g, '').toLowerCase();
+        if (lower.indexOf('javascript:') === 0 || lower.indexOf('vbscript:') === 0 || lower.indexOf('data:text/html') === 0) {
+            return 'about:blank';
+        }
+        return str.replace(/["'()\\\\\\r\\n;]/g, '');
+    }
+
     function getSelectionOffset(root) {
         const selection = window.getSelection();
         if (!selection || selection.rangeCount === 0 || !root.contains(selection.anchorNode)) return null;
@@ -404,7 +413,7 @@ ${modelViewerScript}
                         el.setAttribute('alt', alt);
                     }
                 } else {
-                    el.style.backgroundImage = 'url(' + value + ')';
+                    el.style.backgroundImage = 'url("' + sanitizeCssUrl(value) + '")';
                 }
 
                 if (objectFit) {
@@ -609,7 +618,7 @@ ${modelViewerScript}
                     if (img.tagName === 'IMG') {
                         img.setAttribute('src', base64Url);
                     } else {
-                        img.style.backgroundImage = 'url(' + base64Url + ')';
+                        img.style.backgroundImage = 'url("' + sanitizeCssUrl(base64Url) + '")';
                     }
                     postToParent({
                         source: 'ocms-inline-edit',
@@ -1335,7 +1344,7 @@ ${modelViewerScript}
                     if (target.tagName === 'IMG') {
                         target.setAttribute('src', base64Url);
                     } else {
-                        target.style.backgroundImage = 'url(' + base64Url + ')';
+                        target.style.backgroundImage = 'url("' + sanitizeCssUrl(base64Url) + '")';
                     }
                     postToParent({
                         source: 'ocms-inline-edit',

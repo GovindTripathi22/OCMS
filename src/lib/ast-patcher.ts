@@ -11,7 +11,7 @@ import {
 } from "@/lib/jsx-ast-helpers";
 
 export interface ASTChange {
-    type: "text" | "image" | "link" | "3d-model";
+    type: "text" | "image" | "link" | "3d-model" | "list";
     selector: string;
     newValue: string;
     oldValue?: string;
@@ -19,6 +19,9 @@ export interface ASTChange {
     alt?: string;
     objectFit?: string;
     borderRadius?: string;
+    roughness?: number;
+    metalness?: number;
+    textureUrl?: string;
 }
 
 export interface PatchReport {
@@ -81,6 +84,9 @@ export function patchJSXWithReport(sourceCode: string, changes: ASTChange[]): Pa
             alt: change.alt,
             objectFit: change.objectFit,
             borderRadius: change.borderRadius,
+            roughness: change.roughness,
+            metalness: change.metalness,
+            textureUrl: change.textureUrl,
         });
         matchedSelectors.add(change.selector);
         appliedCount++;
@@ -123,7 +129,7 @@ function chooseTarget(
 ): TargetChoice {
     if (!candidates.length) return { target: null };
 
-    // Priority 1: Check for explicit data-ocms-field binding
+    // Priority 1: Explicit data-ocms-field binding
     if (change.fieldId) {
         const fieldMatch = candidates.find((candidate) => {
             const fieldAttr = readStaticJSXAttribute(candidate.node, "data-ocms-field") ||
@@ -133,7 +139,8 @@ function chooseTarget(
         if (fieldMatch) return { target: fieldMatch };
     }
 
-    if (change.oldValue) {
+    // Priority 2: Exact oldValue match on static JSX elements
+    if (change.oldValue && change.oldValue.trim().length > 0) {
         const normalizedOld = normalizeText(change.oldValue);
         const oldValueMatch = candidates.find((candidate) => {
             const currentValue = readJSXElementValue(candidate, change.type);
@@ -143,6 +150,7 @@ function chooseTarget(
         if (oldValueMatch) return { target: oldValueMatch };
     }
 
+    // Priority 3: Mapped array elements (oldValue matched against static array in writeStaticMappedExpressionValue)
     const mappedCandidates = candidates.filter(isInsideMappedExpression);
     if (mappedCandidates.length === 1) return { target: mappedCandidates[0] };
     if (mappedCandidates.length > 1) {
@@ -152,7 +160,23 @@ function chooseTarget(
         };
     }
 
-    return { target: candidates[0] ?? null };
+    // Never blindly patch candidates[0] when an explicit oldValue failed to match
+    if (change.oldValue && change.oldValue.trim().length > 0) {
+        return {
+            target: null,
+            reason: "stale oldValue: no candidate matched",
+        };
+    }
+
+    // Only allow selector-only matching when there is a single unambiguous candidate
+    if (candidates.length === 1) {
+        return { target: candidates[0] };
+    }
+
+    return {
+        target: null,
+        reason: "ambiguous selector: multiple candidates matched",
+    };
 }
 
 function unmatchedSelector(selector: string, reason?: string): string {

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { patchJSXWithReport, type ASTChange } from "../src/lib/ast-patcher";
 import { patchHTMLWithReport } from "../src/lib/html-patcher";
 import { normalizeChanges } from "../src/lib/publish-change-normalizer";
+import { annotateJSXSource } from "../src/lib/annotate-codemod";
 
 const jsxFixture = `
 export default function Page() {
@@ -159,16 +160,96 @@ assert.match(htmlReport.code, /background-image: url\(\/new-bg\.png\)/);
 assert.match(htmlReport.code, /src="\/new-model\.glb"/);
 
 const normalized = normalizeChanges([
-    { type: "list", selector: "ul > li:nth-of-type(1)", newValue: "List item" },
-    { type: "image", selector: "img.logo", newValue: "/logo.png", alt: "Logo", objectFit: 42 },
+    { fieldId: "list-1", type: "list", selector: "ul > li:nth-of-type(1)", newValue: "List item" },
+    { fieldId: "logo-1", type: "image", selector: "img.logo", newValue: "/logo.png", alt: "Logo", objectFit: 42 },
+    { fieldId: "model-1", type: "3d-model", selector: "model-viewer.hero", newValue: "/shoe.glb", roughness: 0.4, metalness: 0.8, textureUrl: "/tex.png" },
     { type: "unknown", selector: ".ignored", newValue: "Ignored" },
     { type: "text", selector: ".ignored-missing-value" },
 ]);
 
 assert.deepEqual(normalized, [
-    { type: "text", selector: "ul > li:nth-of-type(1)", newValue: "List item" },
-    { type: "image", selector: "img.logo", newValue: "/logo.png", alt: "Logo" },
+    { fieldId: "list-1", type: "list", selector: "ul > li:nth-of-type(1)", newValue: "List item" },
+    { fieldId: "logo-1", type: "image", selector: "img.logo", newValue: "/logo.png", alt: "Logo" },
+    { fieldId: "model-1", type: "3d-model", selector: "model-viewer.hero", newValue: "/shoe.glb", roughness: 0.4, metalness: 0.8, textureUrl: "/tex.png" },
 ]);
+
+// ─── Test Stale oldValue Never Blindly Patches candidates[0] ───
+const jsxStaleReport = patchJSXWithReport(jsxFixture, [
+    { type: "text", selector: "section.hero p", oldValue: "Stale paragraph text that no longer exists", newValue: "Should Not Overwrite" },
+]);
+assert.equal(jsxStaleReport.appliedCount, 0, "stale oldValue in JSX must not blindly patch candidates[0]");
+assert.equal(jsxStaleReport.unmatchedSelectors.length, 1);
+assert.match(jsxStaleReport.unmatchedSelectors[0], /stale oldValue/);
+assert.doesNotMatch(jsxStaleReport.code, /Should Not Overwrite/);
+
+const htmlStaleReport = patchHTMLWithReport(htmlFixture, [
+    { type: "text", selector: "header.hero p", oldValue: "Stale HTML paragraph", newValue: "Should Not Overwrite" },
+]);
+assert.equal(htmlStaleReport.appliedCount, 0, "stale oldValue in HTML must not blindly patch candidates[0]");
+assert.equal(htmlStaleReport.unmatchedSelectors.length, 1);
+assert.match(htmlStaleReport.unmatchedSelectors[0], /stale oldValue/);
+assert.doesNotMatch(htmlStaleReport.code, /Should Not Overwrite/);
+
+// ─── Test Real List Patching (JSX + HTML) ───
+const jsxListFixture = `
+export default function Features() {
+    return (
+        <ul className="features">
+            <li className="item">Old One</li>
+            <li className="item">Old Two</li>
+        </ul>
+    );
+}
+`;
+const jsxListReport = patchJSXWithReport(jsxListFixture, [
+    { type: "list", selector: "ul.features", oldValue: "Old One\nOld Two", newValue: "Alpha\nBeta\nGamma" },
+]);
+assert.equal(jsxListReport.appliedCount, 1, "JSX list edit should apply");
+assert.match(jsxListReport.code, /<li className="item">Alpha<\/li>/);
+assert.match(jsxListReport.code, /<li className="item">Beta<\/li>/);
+assert.match(jsxListReport.code, /<li className="item">Gamma<\/li>/);
+
+const htmlListFixture = `<ul class="features"><li class="item">Old One</li><li class="item">Old Two</li></ul>`;
+const htmlListReport = patchHTMLWithReport(htmlListFixture, [
+    { type: "list", selector: "ul.features", oldValue: "Old One\nOld Two", newValue: "First\nSecond\nThird" },
+]);
+assert.equal(htmlListReport.appliedCount, 1, "HTML list edit should apply");
+assert.match(htmlListReport.code, /<li class="item">First<\/li>/);
+assert.match(htmlListReport.code, /<li class="item">Second<\/li>/);
+assert.match(htmlListReport.code, /<li class="item">Third<\/li>/);
+
+// ─── Test 3D PBR Material Properties Reach Source Code (JSX + HTML) ───
+const jsxPbrReport = patchJSXWithReport(jsxFixture, [
+    {
+        type: "3d-model",
+        selector: "model-viewer.product",
+        oldValue: "/old-model.glb",
+        newValue: "/pbr-model.glb",
+        roughness: 0.25,
+        metalness: 0.85,
+        textureUrl: "/textures/metal.png",
+    },
+]);
+assert.equal(jsxPbrReport.appliedCount, 1, "JSX 3D PBR patch should apply");
+assert.match(jsxPbrReport.code, /roughness="0\.25"/);
+assert.match(jsxPbrReport.code, /metalness="0\.85"/);
+assert.match(jsxPbrReport.code, /texture-url="\/textures\/metal\.png"/);
+
+const htmlPbrReport = patchHTMLWithReport(htmlFixture, [
+    {
+        type: "3d-model",
+        selector: "model-viewer.product",
+        oldValue: "/old-model.glb",
+        newValue: "/pbr-model.glb",
+        roughness: 0.25,
+        metalness: 0.85,
+        textureUrl: "/textures/metal.png",
+    },
+]);
+assert.equal(htmlPbrReport.appliedCount, 1, "HTML 3D PBR patch should apply");
+assert.match(htmlPbrReport.code, /roughness="0\.25"/);
+assert.match(htmlPbrReport.code, /metalness="0\.85"/);
+assert.match(htmlPbrReport.code, /texture-url="\/textures\/metal\.png"/);
 
 const publicTarget = fs.readFileSync("public/test-target.html", "utf8");
 const publicReport = patchHTMLWithReport(publicTarget, [
@@ -292,5 +373,28 @@ assert.match(fullDocReport.code, /<html/i, "html tag must be preserved");
 assert.match(fullDocReport.code, /<head>/i, "head tag must be preserved");
 assert.match(fullDocReport.code, /<body/i, "body tag must be preserved");
 assert.match(fullDocReport.code, /New Headline/);
+
+// ─── Test Deterministic JSX Annotation Codemod (data-ocms-field) ───
+const unannotatedFixture = `
+export default function Landing() {
+    return (
+        <section>
+            <h1 id="hero">Hello</h1>
+            <p>World</p>
+        </section>
+    );
+}
+`;
+const annotated = annotateJSXSource(unannotatedFixture, "src/app/page.tsx");
+assert.equal(annotated.annotatedCount, 2, "codemod should annotate h1 and p");
+assert.match(annotated.code, /data-ocms-field="h1-hero"/);
+const secondPass = annotateJSXSource(annotated.code, "src/app/page.tsx");
+assert.equal(secondPass.annotatedCount, 0, "codemod must be idempotent on already-annotated files");
+
+const patchedAfterAnnotate = patchJSXWithReport(annotated.code, [
+    { type: "text", selector: "h1", fieldId: "h1-hero", newValue: "Bound After Codemod" },
+]);
+assert.equal(patchedAfterAnnotate.appliedCount, 1);
+assert.match(patchedAfterAnnotate.code, /Bound After Codemod/);
 
 console.log("patcher smoke tests passed");

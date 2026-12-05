@@ -3,6 +3,7 @@ import { ScriptMode, SchemaField } from "./types";
 import { toProxyUrl, rewriteSrcset, rewriteCssUrls } from "./url-resolver";
 import { filterScripts, stripEventHandlers } from "./script-sanitizer";
 import { createReferrerAndHistoryGuard } from "./client-bridge";
+import { sanitizeCssUrlValue } from "@/lib/validation";
 
 export function rewriteHtmlAssets(
     html: string,
@@ -91,7 +92,7 @@ export function patchHtmlWithSchema(html: string, schemaFields: SchemaField[]): 
                     if ($el.is("img")) {
                         $el.attr("src", field.value);
                     } else {
-                        $el.css("background-image", `url(${field.value})`);
+                        $el.css("background-image", `url(${sanitizeCssUrlValue(field.value)})`);
                     }
                     modified = true;
                 } else if (field.type === "link") {

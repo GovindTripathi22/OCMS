@@ -1,5 +1,7 @@
+import crypto from "crypto";
 import * as cheerio from "cheerio";
 import type { SchemaField } from "@/types/schema";
+import { LIMITS } from "@/lib/validation";
 /**
  * Rigorous HTML cleaning utility for OCMS.
  *
@@ -77,6 +79,24 @@ function slugify(value: string): string {
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "")
         .slice(0, 48) || "content-field";
+}
+
+function stableFieldId(
+    element: CheerioSelection,
+    type: SchemaField["type"],
+    selector: string
+): string {
+    const explicitAttr = element.attr("data-ocms-field") || element.attr("data-ocms-field-id");
+    if (explicitAttr && explicitAttr.trim()) {
+        return slugify(explicitAttr);
+    }
+    const tag = element.prop("tagName")?.toLowerCase() || "el";
+    const hash = crypto
+        .createHash("sha256")
+        .update(`${type}|${tag}|${selector}`)
+        .digest("hex")
+        .slice(0, 10);
+    return `${tag}-${hash}`;
 }
 
 function titleize(value: string): string {
@@ -244,7 +264,9 @@ export function validateSchemaFields(
 
         const selector = buildPreciseSelector($, element);
         const actualValue = getFieldValue(element, field.type);
-        const baseId = slugify(field.id || field.label || actualValue);
+        const baseId = field.id
+            ? slugify(field.id)
+            : stableFieldId(element, field.type, selector);
         let id = baseId;
         let duplicateIndex = 2;
         while (usedIds.has(id)) {
@@ -269,13 +291,13 @@ export function validateSchemaFields(
 export function extractFallbackSchemaFields(
     rawHtml: string,
     baseUrl?: string,
-    limit = 150
+    limit = LIMITS.SCHEMA_MAX_FIELDS
 ): SchemaField[] {
     const $ = cheerio.load(rawHtml);
     const fields: SchemaField[] = [];
     const usedIds = new Set<string>();
 
-    function addField(element: CheerioSelection, type: SchemaField["type"], idHint: string, labelHint: string) {
+    function addField(element: CheerioSelection, type: SchemaField["type"], _idHint: string, labelHint: string) {
         if (fields.length >= limit) return;
         const value = getFieldValue(element, type);
         if (!value || normalizeValue(value).length < 2) return;
@@ -283,7 +305,7 @@ export function extractFallbackSchemaFields(
         const selector = buildPreciseSelector($, element);
         if (!selector) return;
 
-        const baseId = slugify(idHint || value);
+        const baseId = stableFieldId(element, type, selector);
         let id = baseId;
         let duplicateIndex = 2;
         while (usedIds.has(id)) {

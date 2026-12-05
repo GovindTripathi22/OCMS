@@ -104,6 +104,10 @@ describe("fetchWithValidatedSsrfUrl (live HTTP)", () => {
                 // 302 → a private IP address
                 res.writeHead(302, { Location: "http://127.0.0.1:9999/secret" });
                 res.end();
+            } else if (req.url === "/redirect-metadata") {
+                // 302 → AWS/GCP cloud metadata endpoint
+                res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+                res.end();
             } else {
                 res.writeHead(404);
                 res.end("not found");
@@ -163,6 +167,16 @@ describe("fetchWithValidatedSsrfUrl (live HTTP)", () => {
 
         // Now disable so the redirect target (127.0.0.1) is blocked
         process.env.ALLOW_LOCAL_SSRF = "false";
+
+        await expect(
+            fetchWithValidatedSsrfUrl(url, validation),
+        ).rejects.toThrow(/SSRF blocked redirect/);
+    });
+
+    it("blocks redirect to cloud metadata IP 169.254.169.254 even when ALLOW_LOCAL_SSRF is true", async () => {
+        const url = `${baseUrl}/redirect-metadata`;
+        const validation = await validateUrlForSsrf(url);
+        expect(validation.safe).toBe(true);
 
         await expect(
             fetchWithValidatedSsrfUrl(url, validation),

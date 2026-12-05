@@ -2,10 +2,12 @@
  * Structured Logging for OCMS API Requests & Security Events.
  *
  * Enforces:
- * - Request ID tracking
+ * - Request ID tracking (`getRequestId`, `createRequestLogger`)
  * - Safe metadata (userId, projectId, route, operation, duration)
  * - Zero secret leakage (tokens, cookies, auth headers, credentials never logged)
  */
+
+import crypto from "crypto";
 
 export interface LogContext {
     requestId?: string;
@@ -29,6 +31,7 @@ const REDACTED_KEYS = new Set([
     "cookie",
     "auth_secret",
     "client_secret",
+    "encryption_key",
 ]);
 
 function sanitizeMetadata(meta?: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -44,6 +47,15 @@ function sanitizeMetadata(meta?: Record<string, unknown>): Record<string, unknow
         }
     }
     return clean;
+}
+
+export function getRequestId(req?: Request | Headers | null): string {
+    if (req) {
+        const headers = req instanceof Headers ? req : req.headers;
+        const existing = headers?.get("x-request-id")?.trim();
+        if (existing) return existing;
+    }
+    return crypto.randomUUID();
 }
 
 export const logger = {
@@ -81,3 +93,22 @@ export const logger = {
         console.error(JSON.stringify(payload));
     },
 };
+
+export function createRequestLogger(req: Request | null | undefined, route: string) {
+    const requestId = getRequestId(req);
+    const method = req?.method;
+    const baseContext: LogContext = { requestId, route, ...(method ? { method } : {}) };
+
+    return {
+        requestId,
+        info(message: string, context?: LogContext, metadata?: Record<string, unknown>) {
+            logger.info(message, { ...baseContext, ...context }, metadata);
+        },
+        warn(message: string, context?: LogContext, metadata?: Record<string, unknown>) {
+            logger.warn(message, { ...baseContext, ...context }, metadata);
+        },
+        error(message: string, context?: LogContext, error?: unknown) {
+            logger.error(message, { ...baseContext, ...context }, error);
+        },
+    };
+}

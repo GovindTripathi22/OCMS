@@ -2,7 +2,7 @@
 
 import {
     Globe, RefreshCw, ExternalLink, AlertTriangle,
-    Loader2, Monitor, Code2, ChevronRight,
+    Loader2, Monitor, Code2, ChevronRight, Crosshair,
 } from "lucide-react";
 import { useState, useCallback, RefObject, useEffect, useRef } from "react";
 
@@ -35,16 +35,18 @@ export default function LivePreview({
     const [isInspecting, setIsInspecting] = useState(false);
 
     // Sync inspection state to the preview iframe
+    // Never transmit previewNonce when scriptMode === "dynamic" (opaque origin)
     useEffect(() => {
         const iframe = iframeRef.current;
         if (!iframe?.contentWindow) return;
+        if (scriptMode !== "static") return;
         iframe.contentWindow.postMessage({
             source: 'ocms-parent',
             action: 'toggle-inspector',
             enabled: isInspecting,
             nonce: previewNonce,
-        }, "*");
-    }, [isInspecting, iframeRef, previewUrl, isLoading, previewNonce]);
+        }, window.location.origin);
+    }, [isInspecting, iframeRef, previewUrl, isLoading, previewNonce, scriptMode]);
 
     // Mobile: whether the URL bar is expanded
     const [urlBarExpanded, setUrlBarExpanded] = useState(false);
@@ -55,7 +57,10 @@ export default function LivePreview({
     }, [previewUrl]);
 
     const buildProxyUrl = useCallback((targetUrl: string) => {
-        const params = new URLSearchParams({ url: targetUrl, scriptMode, nonce: previewNonce });
+        const params = new URLSearchParams({ url: targetUrl, scriptMode });
+        if (scriptMode === "static" && previewNonce) {
+            params.set("nonce", previewNonce);
+        }
         if (projectId) params.set("projectId", projectId);
         return `/api/proxy?${params.toString()}`;
     }, [projectId, scriptMode, previewNonce]);
@@ -231,6 +236,8 @@ export default function LivePreview({
                 <button
                     type="button"
                     onClick={() => setIsInspecting((prev) => !prev)}
+                    aria-label="Toggle visual inspect mode"
+                    aria-pressed={isInspecting}
                     className={`shrink-0 p-2 sm:p-2.5 border-[3px] border-black rounded-md font-black uppercase text-xs flex items-center gap-1.5 shadow-[2px_2px_0px_#000] active:scale-95 transition-all touch-manipulation ${
                         isInspecting
                             ? "bg-[var(--ocms-orange)] text-white shadow-[1px_1px_0px_#000] translate-x-[1px] translate-y-[1px]"
@@ -238,7 +245,7 @@ export default function LivePreview({
                     }`}
                     title="Visual Inspect Mode (Click to Add Fields)"
                 >
-                    <span className="w-3.5 h-3.5 flex items-center justify-center font-bold">🎯</span>
+                    <Crosshair className="w-3.5 h-3.5" aria-hidden="true" />
                     <span className="hidden lg:inline text-[10px]">Inspect</span>
                 </button>
 

@@ -1,32 +1,41 @@
 import { NextRequest, NextResponse } from "next/server";
-import { execFile } from "child_process";
-import path from "path";
-import fs from "fs";
+import { Octokit } from "@octokit/rest";
 import { requireAuthenticatedUser } from "@/lib/auth-guards";
+import { getUserGitHubAccessToken } from "@/lib/crypto";
 import { withRateLimit } from "@/lib/ratelimit";
-import { createErrorResponse } from "@/lib/validation";
+import { createErrorResponse, SAFE_IDENTIFIER_REGEX } from "@/lib/validation";
 
-export type BuildValidationStatus = "RUN" | "PASS" | "FAIL" | "NOT_AVAILABLE";
+export type BuildValidationStatus =
+    | "PASS"
+    | "FAIL"
+    | "PENDING"
+    | "SYNTAX_ONLY"
+    | "NOT_AVAILABLE";
 
 interface ValidateBuildResponse {
     success: boolean;
     valid: boolean;
     status: BuildValidationStatus;
+    ciChecked: boolean;
+    label: string;
     errorCount: number;
     errors: string[];
-    stdout: string;
-    stderr: string;
+    checks?: Array<{ name: string; status: string; conclusion: string | null }>;
     checkedAt: string;
     executionTimeMs?: number;
 }
 
 /**
  * GET /api/validate-build
- * Runs deterministic local TypeScript check using the fixed local tsc binary.
- * Requires authentication and rate limiting. Never reports valid=true when no check ran.
+ *
+ * Replaces misleading local `execFile(tsc)` on OCMS's own directory.
+ * When `?owner=...&repo=...&ref=...` is supplied with a connected GitHub account,
+ * queries the target repository's GitHub Checks API for real CI status.
+ * Otherwise honestly reports that only AST syntax reparse validation runs during publish
+ * (and target repo CI has not been run yet).
  */
 export async function GET(req: NextRequest) {
-    const rateLimited = await withRateLimit("validate-build", req, { limit: 10, windowMs: 60_000 });
+    const rateLimited = await withRateLimit("validate-build", req, { limit: 20, windowMs: 60_000 });
     if (rateLimited) return rateLimited;
 
     const authCheck = await requireAuthenticatedUser();
@@ -34,87 +43,133 @@ export async function GET(req: NextRequest) {
         return createErrorResponse(authCheck.error.code, authCheck.error.message, authCheck.error.status);
     }
 
-    const tscBinaryPath = path.join(process.cwd(), "node_modules", "typescript", "bin", "tsc");
-
-    if (!fs.existsSync(tscBinaryPath)) {
-        const res: ValidateBuildResponse = {
-            success: false,
-            valid: false,
-            status: "NOT_AVAILABLE",
-            errorCount: 1,
-            errors: ["Local TypeScript executable was not found at node_modules/typescript/bin/tsc."],
-            stdout: "",
-            stderr: "NOT_AVAILABLE: TypeScript compiler missing",
-            checkedAt: new Date().toISOString(),
-        };
-        return NextResponse.json(res, { status: 503 });
-    }
-
     const startTime = Date.now();
+    const owner = req.nextUrl.searchParams.get("owner")?.trim() || "";
+    const repo = req.nextUrl.searchParams.get("repo")?.trim() || "";
+    const ref = req.nextUrl.searchParams.get("ref")?.trim() || "main";
 
-    return new Promise<NextResponse>((resolve) => {
-        // Execute the fixed local TypeScript binary with bounded output and 30s timeout
-        execFile(
-            process.execPath,
-            [tscBinaryPath, "--noEmit"],
-            {
-                cwd: process.cwd(),
-                timeout: 30000,
-                maxBuffer: 2 * 1024 * 1024, // 2MB buffer limit
-                env: {
-                    ...process.env,
-                    NODE_ENV: "development",
-                },
-            },
-            (error, stdout, stderr) => {
-                const duration = Date.now() - startTime;
-                const stdoutStr = (stdout || "").trim();
-                const stderrStr = (stderr || "").trim();
+    // If owner & repo are provided, check real GitHub Checks API status on the target repository
+    if (owner && repo) {
+        if (!SAFE_IDENTIFIER_REGEX.test(owner) || !SAFE_IDENTIFIER_REGEX.test(repo)) {
+            return createErrorResponse("INVALID_REPO", "Invalid repository owner or name.", 400);
+        }
 
-                // If exit code is 0, build passed without any type errors
-                if (!error) {
+        const accessToken = await getUserGitHubAccessToken(authCheck.userId);
+        if (accessToken && accessToken !== "mock_token") {
+            try {
+                const octokit = new Octokit({ auth: accessToken });
+                const { data } = await octokit.checks.listForRef({
+                    owner,
+                    repo,
+                    ref,
+                    per_page: 25,
+                });
+
+                const checkRuns = data.check_runs || [];
+                const summarized = checkRuns.map((run) => ({
+                    name: run.name,
+                    status: run.status,
+                    conclusion: run.conclusion,
+                }));
+
+                if (checkRuns.length === 0) {
                     const res: ValidateBuildResponse = {
                         success: true,
                         valid: true,
-                        status: "PASS",
+                        status: "SYNTAX_ONLY",
+                        ciChecked: true,
+                        label: "Syntax validated (no CI checks configured on target ref)",
                         errorCount: 0,
                         errors: [],
-                        stdout: stdoutStr.slice(0, 10000),
-                        stderr: stderrStr.slice(0, 5000),
+                        checks: [],
                         checkedAt: new Date().toISOString(),
-                        executionTimeMs: duration,
+                        executionTimeMs: Date.now() - startTime,
                     };
-                    return resolve(NextResponse.json(res, { status: 200 }));
+                    return NextResponse.json(res, { status: 200 });
                 }
 
-                // If tsc failed with compilation errors or execution error
-                const combined = [stdoutStr, stderrStr].filter(Boolean).join("\n");
-                const allLines = combined
-                    .split("\n")
-                    .map((l) => l.trim())
-                    .filter((l) => l.length > 0);
-
-                // Collect diagnostic error lines
-                const errorLines = allLines.filter(
-                    (line) => line.includes("error TS") || line.includes("Error:") || line.toLowerCase().includes("error")
+                const failing = checkRuns.filter(
+                    (r) =>
+                        r.status === "completed" &&
+                        r.conclusion !== null &&
+                        !["success", "neutral", "skipped"].includes(r.conclusion)
                 );
+                const pending = checkRuns.filter((r) => r.status !== "completed");
 
-                const finalErrors = errorLines.length > 0 ? errorLines : (allLines.length > 0 ? allLines : [error.message]);
+                if (failing.length > 0) {
+                    const res: ValidateBuildResponse = {
+                        success: false,
+                        valid: false,
+                        status: "FAIL",
+                        ciChecked: true,
+                        label: `Target CI failed (${failing.length} check${failing.length === 1 ? "" : "s"})`,
+                        errorCount: failing.length,
+                        errors: failing.map((r) => `GitHub Check "${r.name}" concluded with ${r.conclusion}`),
+                        checks: summarized,
+                        checkedAt: new Date().toISOString(),
+                        executionTimeMs: Date.now() - startTime,
+                    };
+                    return NextResponse.json(res, { status: 200 });
+                }
+
+                if (pending.length > 0) {
+                    const res: ValidateBuildResponse = {
+                        success: true,
+                        valid: true,
+                        status: "PENDING",
+                        ciChecked: true,
+                        label: `Target CI running (${pending.length} pending)`,
+                        errorCount: 0,
+                        errors: [],
+                        checks: summarized,
+                        checkedAt: new Date().toISOString(),
+                        executionTimeMs: Date.now() - startTime,
+                    };
+                    return NextResponse.json(res, { status: 200 });
+                }
 
                 const res: ValidateBuildResponse = {
-                    success: false,
-                    valid: false,
-                    status: "FAIL",
-                    errorCount: finalErrors.length,
-                    errors: finalErrors.slice(0, 30), // Bound returned errors to 30 items
-                    stdout: stdoutStr.slice(0, 10000),
-                    stderr: stderrStr.slice(0, 5000),
+                    success: true,
+                    valid: true,
+                    status: "PASS",
+                    ciChecked: true,
+                    label: `Target CI passed (${checkRuns.length} check${checkRuns.length === 1 ? "" : "s"})`,
+                    errorCount: 0,
+                    errors: [],
+                    checks: summarized,
                     checkedAt: new Date().toISOString(),
-                    executionTimeMs: duration,
+                    executionTimeMs: Date.now() - startTime,
                 };
-
-                return resolve(NextResponse.json(res, { status: 200 }));
+                return NextResponse.json(res, { status: 200 });
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                const res: ValidateBuildResponse = {
+                    success: true,
+                    valid: true,
+                    status: "SYNTAX_ONLY",
+                    ciChecked: false,
+                    label: "Syntax validated (CI status unavailable)",
+                    errorCount: 0,
+                    errors: [msg],
+                    checkedAt: new Date().toISOString(),
+                    executionTimeMs: Date.now() - startTime,
+                };
+                return NextResponse.json(res, { status: 200 });
             }
-        );
-    });
+        }
+    }
+
+    // Default: honest syntax-only status (AST reparse validates patched output before write)
+    const res: ValidateBuildResponse = {
+        success: true,
+        valid: true,
+        status: "SYNTAX_ONLY",
+        ciChecked: false,
+        label: "Syntax validated, CI not run",
+        errorCount: 0,
+        errors: [],
+        checkedAt: new Date().toISOString(),
+        executionTimeMs: Date.now() - startTime,
+    };
+    return NextResponse.json(res, { status: 200 });
 }

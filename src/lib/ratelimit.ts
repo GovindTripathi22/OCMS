@@ -1,5 +1,9 @@
 /**
  * Runtime route limiter and DB-backed user quota helpers for OCMS.
+ *
+ * Uses the database-backed `RateLimitBucket` table in production for multi-instance
+ * consistency, with periodic expired-bucket pruning and a bounded in-memory fallback
+ * for development and unit tests.
  */
 
 import crypto from "crypto";
@@ -32,14 +36,65 @@ interface RuntimeBucket {
 
 const DEFAULT_RUNTIME_LIMIT = 60;
 const DEFAULT_RUNTIME_WINDOW_MS = 60_000;
+const PRUNE_INTERVAL_MS = 60_000;
+const MAX_IN_MEMORY_BUCKETS = 2000;
 
 const runtimeBucketStore = globalThis as typeof globalThis & {
     __ocmsRuntimeRateLimitBuckets?: Map<string, RuntimeBucket>;
+    __ocmsRuntimeRateLimitLastPrune?: number;
 };
 
 const runtimeBuckets: Map<string, RuntimeBucket> =
     runtimeBucketStore.__ocmsRuntimeRateLimitBuckets ?? new Map<string, RuntimeBucket>();
 runtimeBucketStore.__ocmsRuntimeRateLimitBuckets = runtimeBuckets;
+
+function shouldUseDbRateLimit(): boolean {
+    if (process.env.NODE_ENV === "test") return false;
+    const delegate = (prisma as unknown as { rateLimitBucket?: { findUnique?: unknown } }).rateLimitBucket;
+    return process.env.NODE_ENV === "production" && typeof delegate?.findUnique === "function";
+}
+
+async function checkDbBucket(
+    key: string,
+    limit: number,
+    windowMs: number,
+    now: number
+): Promise<{ exceeded: boolean; retryAfterSeconds?: number }> {
+    const nowDate = new Date(now);
+    const nextReset = new Date(now + windowMs);
+
+    const existing = await prisma.rateLimitBucket.findUnique({ where: { key } });
+
+    if (!existing || existing.resetAt.getTime() <= now) {
+        await prisma.rateLimitBucket.upsert({
+            where: { key },
+            create: { key, count: 1, resetAt: nextReset },
+            update: { count: 1, resetAt: nextReset },
+        });
+        return { exceeded: false };
+    }
+
+    if (existing.count >= limit) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt.getTime() - now) / 1000));
+        return { exceeded: true, retryAfterSeconds };
+    }
+
+    await prisma.rateLimitBucket.update({
+        where: { key },
+        data: { count: { increment: 1 } },
+    });
+
+    // Periodic expired bucket cleanup in DB
+    const lastPrune = runtimeBucketStore.__ocmsRuntimeRateLimitLastPrune ?? 0;
+    if (now - lastPrune >= PRUNE_INTERVAL_MS) {
+        runtimeBucketStore.__ocmsRuntimeRateLimitLastPrune = now;
+        prisma.rateLimitBucket
+            .deleteMany({ where: { resetAt: { lte: nowDate } } })
+            .catch(() => {});
+    }
+
+    return { exceeded: false };
+}
 
 export async function withRateLimit(
     scope: string,
@@ -49,8 +104,28 @@ export async function withRateLimit(
     const limit = options.limit ?? DEFAULT_RUNTIME_LIMIT;
     const windowMs = options.windowMs ?? DEFAULT_RUNTIME_WINDOW_MS;
     const now = Date.now();
+    const identities = requestRateLimitIdentities(req);
 
-    for (const identity of requestRateLimitIdentities(req)) {
+    if (shouldUseDbRateLimit()) {
+        try {
+            for (const identity of identities) {
+                const key = `${scope}:${identity}`;
+                const check = await checkDbBucket(key, limit, windowMs, now);
+                if (check.exceeded) {
+                    const retryAfter = check.retryAfterSeconds ?? 1;
+                    return NextResponse.json(
+                        { error: "Rate limit exceeded", retryAfter },
+                        { status: 429, headers: { "Retry-After": String(retryAfter) } }
+                    );
+                }
+            }
+            return null;
+        } catch {
+            // Fall through to bounded in-memory store if database is unreachable
+        }
+    }
+
+    for (const identity of identities) {
         const key = `${scope}:${identity}`;
         const bucket = runtimeBuckets.get(key);
 
@@ -107,10 +182,24 @@ function hashIdentity(value: string): string {
 }
 
 function pruneRuntimeBuckets(now: number): void {
-    if (runtimeBuckets.size < 1000) return;
+    const lastPrune = runtimeBucketStore.__ocmsRuntimeRateLimitLastPrune ?? 0;
+    if (now - lastPrune < PRUNE_INTERVAL_MS && runtimeBuckets.size < MAX_IN_MEMORY_BUCKETS) {
+        return;
+    }
+    runtimeBucketStore.__ocmsRuntimeRateLimitLastPrune = now;
     runtimeBuckets.forEach((bucket, key) => {
         if (bucket.resetAt <= now) runtimeBuckets.delete(key);
     });
+    // Hard cap to prevent unbounded memory growth under bursty traffic
+    if (runtimeBuckets.size > MAX_IN_MEMORY_BUCKETS) {
+        const overflow = runtimeBuckets.size - MAX_IN_MEMORY_BUCKETS;
+        let removed = 0;
+        for (const key of Array.from(runtimeBuckets.keys())) {
+            runtimeBuckets.delete(key);
+            removed++;
+            if (removed >= overflow) break;
+        }
+    }
 }
 
 export async function checkAndIncrementQuota(

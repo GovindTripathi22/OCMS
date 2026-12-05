@@ -75,6 +75,7 @@ model User {
   // OCMS-specific
   subscription  SubscriptionType @default(FREE)
   projects      Project[]
+  revisions     FieldRevision[]
 
   // Rate Limiting — simple DB counter approach
   generationsUsed  Int       @default(0)
@@ -123,6 +124,7 @@ model Project {
 
   // 3D Engine Assets
   assets    Asset3D[]
+  revisions FieldRevision[]
 
   @@index([userId])
 }
@@ -187,6 +189,34 @@ model WebhookEvent {
   processedAt DateTime @default(now())
 
   @@index([processedAt])
+}
+
+model FieldRevision {
+  id         String   @id @default(cuid())
+  projectId  String
+  fieldId    String
+  selector   String
+  oldValue   String?
+  newValue   String
+  userId     String
+  commitSha  String?
+  createdAt  DateTime @default(now())
+
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@index([fieldId])
+  @@index([userId])
+}
+
+model RateLimitBucket {
+  key       String   @id
+  count     Int      @default(1)
+  resetAt   DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([resetAt])
 }
 
 // ─────────────────────────────────────────────────

@@ -75,11 +75,16 @@
             if (!el) return;
 
             if (change.type === "image") {
+                var lcImg = value.toLowerCase().trim();
+                if (lcImg.indexOf("javascript:") === 0 || lcImg.indexOf("vbscript:") === 0 || lcImg.indexOf("data:text/html") === 0) {
+                    return;
+                }
                 if (el.tagName === "IMG") {
                     el.src = value;
                     if (change.alt !== undefined) el.alt = change.alt;
                 } else {
-                    el.style.backgroundImage = "url(" + value + ")";
+                    var safeUrl = value.replace(/["'()\\\r\n;]/g, "");
+                    el.style.backgroundImage = 'url("' + safeUrl + '")';
                 }
                 if (change.objectFit) el.style.objectFit = change.objectFit;
                 if (change.borderRadius) el.style.borderRadius = change.borderRadius;

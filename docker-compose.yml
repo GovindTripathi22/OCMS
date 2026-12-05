@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ocms
+      POSTGRES_PASSWORD: ocms_dev_password
+      POSTGRES_DB: ocms
+    ports:
+      - "5432:5432"
+    volumes:
+      - ocms_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ocms"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ocms_minio_admin
+      MINIO_ROOT_PASSWORD: ocms_minio_password
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - ocms_minio:/data
+
+volumes:
+  ocms_pgdata:
+  ocms_minio:

@@ -1,6 +1,7 @@
 import { parse } from "@babel/parser";
 import traverse, { type NodePath } from "@babel/traverse";
 import * as t from "@babel/types";
+import { sanitizeCssUrlValue } from "@/lib/validation";
 
 export type JSXFieldType = "text" | "image" | "link" | "3d-model" | "list" | string;
 
@@ -8,6 +9,9 @@ export interface JSXWriteOptions {
     alt?: string;
     objectFit?: string;
     borderRadius?: string;
+    roughness?: number;
+    metalness?: number;
+    textureUrl?: string;
 }
 
 export interface AttributeSelector {
@@ -74,6 +78,13 @@ export function readJSXElementValue(path: NodePath<t.JSXElement>, type: JSXField
         return modelNode ? readStaticJSXAttribute(modelNode, "src") : readStaticJSXAttribute(path.node, "src");
     }
 
+    if (fieldType === "list") {
+        const listItems = getDirectListItemChildren(path.node);
+        if (listItems.length > 0) {
+            return listItems.map((li) => normalizeText(readTextContent(li))).join("\n");
+        }
+    }
+
     return normalizeText(readTextContent(path.node));
 }
 
@@ -105,8 +116,13 @@ export function writeJSXElementValue(
 ): void {
     const fieldType = type.toLowerCase();
 
-    if (fieldType === "text" || fieldType === "list") {
+    if (fieldType === "text") {
         replaceElementText(path.node, newValue);
+        return;
+    }
+
+    if (fieldType === "list") {
+        replaceListItems(path.node, newValue);
         return;
     }
 
@@ -120,7 +136,7 @@ export function writeJSXElementValue(
         }
 
         mergeStyleProperties(path.node.openingElement, {
-            backgroundImage: `url(${newValue})`,
+            backgroundImage: `url(${sanitizeCssUrlValue(newValue)})`,
             objectFit: options.objectFit,
             borderRadius: options.borderRadius,
         });
@@ -138,6 +154,11 @@ export function writeJSXElementValue(
         const modelNode = findFirstElementNode(path.node, isModelElement) ?? path.node;
         setJSXAttribute(modelNode.openingElement, "src", newValue);
         if (options.alt !== undefined) setJSXAttribute(modelNode.openingElement, "alt", options.alt);
+        if (options.roughness !== undefined) setJSXAttribute(modelNode.openingElement, "roughness", String(options.roughness));
+        if (options.metalness !== undefined) setJSXAttribute(modelNode.openingElement, "metalness", String(options.metalness));
+        if (options.textureUrl !== undefined) {
+            setJSXAttribute(modelNode.openingElement, "texture-url", sanitizeCssUrlValue(options.textureUrl));
+        }
         applyStyleOptions(modelNode, options);
     }
 }
@@ -802,6 +823,74 @@ function replaceElementText(node: t.JSXElement, newValue: string): void {
 
     // 3. Fallback plain text replacement with safe JSX delimiter escaping
     node.children = [createSafeJSXTextNode(newValue)];
+}
+
+function getDirectListItemChildren(node: t.JSXElement): t.JSXElement[] {
+    return node.children.filter(
+        (child): child is t.JSXElement =>
+            t.isJSXElement(child) && getJSXTagName(child).toLowerCase() === "li"
+    );
+}
+
+function parseListItems(rawValue: string): string[] {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+                return parsed.map((item) => String(item).trim()).filter(Boolean);
+            }
+        } catch {
+            // Fall through to newline splitting
+        }
+    }
+    return rawValue
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+}
+
+function replaceListItems(node: t.JSXElement, newValue: string): void {
+    const existingItems = getDirectListItemChildren(node);
+    const tagName = getJSXTagName(node).toLowerCase();
+
+    // If selector targets a single <li> or non-list element with no <li> children, edit text directly
+    if (existingItems.length === 0 && tagName !== "ul" && tagName !== "ol") {
+        replaceElementText(node, newValue);
+        return;
+    }
+
+    const items = parseListItems(newValue);
+    if (items.length === 0) {
+        node.children = [];
+        return;
+    }
+
+    const templateItem = existingItems[existingItems.length - 1] ?? null;
+    const nextItemNodes: t.JSXElement[] = items.map((itemText, index) => {
+        if (index < existingItems.length) {
+            const targetLi = existingItems[index];
+            replaceElementText(targetLi, itemText);
+            return targetLi;
+        }
+        if (templateItem) {
+            const clonedLi = t.cloneNode(templateItem, true);
+            replaceElementText(clonedLi, itemText);
+            return clonedLi;
+        }
+        return t.jsxElement(
+            t.jsxOpeningElement(t.jsxIdentifier("li"), [], false),
+            t.jsxClosingElement(t.jsxIdentifier("li")),
+            [createSafeJSXTextNode(itemText)]
+        );
+    });
+
+    // Preserve non-<li> children (like indentation/whitespace) only minimally; replace list items cleanly
+    node.openingElement.selfClosing = false;
+    if (!node.closingElement) {
+        node.closingElement = t.jsxClosingElement(t.cloneNode(node.openingElement.name));
+    }
+    node.children = nextItemNodes;
 }
 
 function findFirstElementNode(

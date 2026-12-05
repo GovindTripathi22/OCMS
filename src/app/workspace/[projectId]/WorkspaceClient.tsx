@@ -255,13 +255,39 @@ export default function WorkspaceClient({ project, initialSchema }: WorkspaceCli
         });
     }, [pushHistory]);
 
-    const handleModelInjected = useCallback((targetFieldId: string, modelPath: string) => {
+    const handleModelInjected = useCallback((targetFieldId: string, modelPath: string, assetId?: string) => {
+        const inferredAssetId = assetId || modelPath.match(/\/models\/([^/]+)\//)?.[1];
         setSchema((prev) => {
-            const next = prev.map((f) =>
-                f.id === targetFieldId
-                    ? { ...f, type: "3d-model" as const, value: modelPath }
-                    : f
-            );
+            const hasTarget = prev.some((f) => f.id === targetFieldId);
+            let next: SchemaField[];
+            if (hasTarget) {
+                next = prev.map((f) =>
+                    f.id === targetFieldId
+                        ? { ...f, type: "3d-model" as const, value: modelPath, ...(inferredAssetId ? { assetId: inferredAssetId } : {}) }
+                        : f
+                );
+            } else {
+                const existingModelOrImg = prev.find((f) => f.type === "3d-model") || prev.find((f) => f.type === "image");
+                if (existingModelOrImg) {
+                    next = prev.map((f) =>
+                        f.id === existingModelOrImg.id
+                            ? { ...f, type: "3d-model" as const, value: modelPath, ...(inferredAssetId ? { assetId: inferredAssetId } : {}) }
+                            : f
+                    );
+                } else {
+                    next = [
+                        ...prev,
+                        {
+                            id: targetFieldId || `model-${Date.now()}`,
+                            type: "3d-model" as const,
+                            label: "3D Model Asset",
+                            value: modelPath,
+                            selector: "model-viewer",
+                            ...(inferredAssetId ? { assetId: inferredAssetId } : {}),
+                        },
+                    ];
+                }
+            }
             pushHistory(next);
             return next;
         });
@@ -270,14 +296,14 @@ export default function WorkspaceClient({ project, initialSchema }: WorkspaceCli
     useEffect(() => {
         const iframe = iframeRef.current;
         if (!iframe?.contentWindow || !iframeLoaded) return;
+        if (previewScriptMode !== "static") return;
 
         const changesPayload = buildChangesPayload(schema);
-
         iframe.contentWindow.postMessage(
             { source: "ocms-live-bridge", changes: changesPayload, nonce: previewNonce },
-            "*"
+            window.location.origin
         );
-    }, [schema, iframeLoaded, buildChangesPayload, previewNonce]);
+    }, [schema, iframeLoaded, buildChangesPayload, previewNonce, previewScriptMode]);
 
     const schemaRevisionRef = useRef<number>(project.schemaRevision ?? 0);
     const [hasConflict, setHasConflict] = useState(false);
@@ -673,12 +699,13 @@ export default function WorkspaceClient({ project, initialSchema }: WorkspaceCli
     const broadcastGhostEvent = useCallback((type: "AI_EDIT_START" | "AI_EDIT_END", selector?: string, text?: string) => {
         const iframe = iframeRef.current;
         if (!iframe?.contentWindow || !iframeLoaded) return;
+        if (previewScriptMode !== "static") return;
 
         iframe.contentWindow.postMessage(
             { source: "ocms-editor", type, selector, text, nonce: previewNonce },
-            "*"
+            window.location.origin
         );
-    }, [iframeLoaded, previewNonce]);
+    }, [iframeLoaded, previewNonce, previewScriptMode]);
 
     useEffect(() => {
         const handleMessage = async (event: MessageEvent) => {
@@ -709,11 +736,13 @@ export default function WorkspaceClient({ project, initialSchema }: WorkspaceCli
                         }
                     }
 
-                    const changesPayload = buildChangesPayload(schema);
-                    iframeRef.current?.contentWindow?.postMessage(
-                        { source: "ocms-live-bridge", changes: changesPayload, nonce: previewNonce },
-                        "*"
-                    );
+                    if (previewScriptMode === "static") {
+                        const changesPayload = buildChangesPayload(schema);
+                        iframeRef.current?.contentWindow?.postMessage(
+                            { source: "ocms-live-bridge", changes: changesPayload, nonce: previewNonce },
+                            window.location.origin
+                        );
+                    }
 
                     // If workspace has no editable fields yet, automatically trigger scan
                     if (schema.length === 0 && !hasAutoScannedRef.current) {
@@ -781,7 +810,7 @@ export default function WorkspaceClient({ project, initialSchema }: WorkspaceCli
                         throw new Error(errData.message || errData.error || `Upload failed with status ${response.status}`);
                     }
                     const asset = await response.json();
-                    handleModelInjected(targetFieldId, asset.path || asset.urlHighPoly);
+                    handleModelInjected(targetFieldId, asset.path || asset.urlHighPoly, asset.id);
                     showToast("3D model uploaded successfully!");
                 }
 
@@ -915,6 +944,8 @@ export default function WorkspaceClient({ project, initialSchema }: WorkspaceCli
                         onSchemaReplace={handleSchemaReplace}
                         broadcastGhostEvent={broadcastGhostEvent}
                         previewMessageNonce={previewNonce}
+                        previewScriptMode={previewScriptMode}
+                        iframeRef={iframeRef}
                         previewUrl={previewUrl}
                         isScanning={isScanning}
                         onScanPage={handleScanPage}

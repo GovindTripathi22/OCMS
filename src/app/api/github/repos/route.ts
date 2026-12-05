@@ -22,6 +22,13 @@ export async function GET(req: NextRequest) {
         }
 
         if (accessToken === "mock_token") {
+            if (process.env.NODE_ENV === "production") {
+                return NextResponse.json(
+                    { authenticated: false, error: "Local workspace scanning is disabled in production.", repos: [] },
+                    { status: 403 }
+                );
+            }
+
             const searchParams = req.nextUrl.searchParams;
             const owner = searchParams.get("owner");
             const repo = searchParams.get("repo");

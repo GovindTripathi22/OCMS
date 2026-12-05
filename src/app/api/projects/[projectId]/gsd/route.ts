@@ -75,12 +75,36 @@ async function commitFile(
 
 async function saveGsdFiles(
     projectId: string,
-    files: Partial<GsdFiles>
+    files: Partial<GsdFiles>,
+    existingGsdState?: Record<string, string> | null
 ) {
     // Persist GSD planning files to dedicated database columns only (do not pollute user repository)
     const updateData: Prisma.ProjectUpdateInput = {};
-    if (files.stateMd !== undefined) {
-        updateData.gsdState = { stateMd: files.stateMd };
+    if (
+        files.stateMd !== undefined ||
+        files.roadmapMd !== undefined ||
+        files.requirementsMd !== undefined ||
+        files.projectMd !== undefined
+    ) {
+        let baseState = existingGsdState;
+        if (!baseState) {
+            try {
+                const current = await prisma.project.findUnique({
+                    where: { id: projectId },
+                    select: { gsdState: true },
+                });
+                baseState = (current?.gsdState as Record<string, string> | null) || {};
+            } catch {
+                baseState = {};
+            }
+        }
+        updateData.gsdState = {
+            ...baseState,
+            ...(files.stateMd !== undefined ? { stateMd: files.stateMd } : {}),
+            ...(files.roadmapMd !== undefined ? { roadmapMd: files.roadmapMd } : {}),
+            ...(files.requirementsMd !== undefined ? { requirementsMd: files.requirementsMd } : {}),
+            ...(files.projectMd !== undefined ? { projectMd: files.projectMd } : {}),
+        };
     }
     if (files.contextMd !== undefined) {
         updateData.gsdContext = { contextMd: files.contextMd };
@@ -365,9 +389,13 @@ export async function POST(
             executionTasks.push({ name: "Image Accessibility", status: "PASS", details: `All ${imageFields.length} image(s) have alt text` });
         }
 
-        // Update GSD state
-        state.currentPlanNum = Math.min(state.totalPlans, state.currentPlanNum + 1);
-        state.phaseStatus = errors.length > 0 ? "Execution issues found" : "Phase complete";
+        // Update GSD state — only advance plan progress when zero errors occurred
+        if (errors.length === 0) {
+            state.currentPlanNum = Math.min(state.totalPlans, state.currentPlanNum + 1);
+            state.phaseStatus = "Phase complete";
+        } else {
+            state.phaseStatus = "Execution issues found";
+        }
         state.lastActivity = `Executed plan 01 for phase ${state.currentPhaseNum} (${executionTasks.filter(t => t.status === "PASS").length}/${executionTasks.length} checks passed)`;
 
         await saveGsdFiles(params.projectId, {

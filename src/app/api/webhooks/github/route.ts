@@ -5,6 +5,7 @@ import { Octokit } from "@octokit/rest";
 import * as cheerio from "cheerio";
 import crypto from "crypto";
 import { decryptToken } from "@/lib/crypto";
+import type { SchemaField as TypedSchemaField } from "@/types/schema";
 
 // ---------- Types ----------
 
@@ -31,15 +32,36 @@ interface SchemaField {
  *      literals / attribute values.
  *   3. Keep the existing value (nothing found → no change).
  */
-function syncSchemaFromSource(
+async function syncSchemaFromSource(
     sourceCode: string,
     currentSchema: SchemaField[],
-): SchemaField[] {
+    filePath: string = "",
+): Promise<SchemaField[]> {
+    // Tier 0: For JSX/TSX files, try Babel AST extraction first
+    const isHtml = filePath.toLowerCase().endsWith(".html") || filePath.toLowerCase().endsWith(".htm");
+    let astUpdated: SchemaField[] | null = null;
+    if (!isHtml) {
+        try {
+            const { syncSchemaFromSource: astSyncSchemaFromSource } = await import("@/lib/source-sync");
+            astUpdated = astSyncSchemaFromSource(
+                sourceCode,
+                currentSchema as unknown as TypedSchemaField[]
+            ) as unknown as SchemaField[];
+        } catch {
+            astUpdated = null;
+        }
+    }
+
     // Cheerio can partially parse JSX — it won't understand JS expressions but
     // will pick up static HTML-like tags and their attributes / text content.
     const $ = cheerio.load(sourceCode, { xmlMode: false });
 
-    return currentSchema.map((field) => {
+    return currentSchema.map((field, idx) => {
+        const astCandidate = astUpdated?.[idx];
+        if (astCandidate && astCandidate.value !== field.value) {
+            return { ...field, ...astCandidate };
+        }
+
         const updated = { ...field };
 
         // --- Tier 1: Cheerio selector ---
@@ -56,8 +78,8 @@ function syncSchemaFromSource(
             return updated;
         }
 
-        // --- Tier 3: Keep existing value ---
-        return updated;
+        // --- Tier 3: Keep AST or existing value ---
+        return astCandidate ? { ...field, ...astCandidate } : updated;
     });
 }
 
@@ -176,7 +198,7 @@ function extractViaRegex(
 const processedDeliveries = new Map<string, number>();
 const DELIVERY_TTL_MS = 60 * 60 * 1000; // 1 hour
 
-function isDuplicateDelivery(deliveryId: string): boolean {
+async function isDuplicateDelivery(deliveryId: string, eventName: string): Promise<boolean> {
     const now = Date.now();
     processedDeliveries.forEach((timestamp, id) => {
         if (now - timestamp > DELIVERY_TTL_MS) {
@@ -186,6 +208,25 @@ function isDuplicateDelivery(deliveryId: string): boolean {
     if (processedDeliveries.has(deliveryId)) {
         return true;
     }
+
+    // Check and record in database for multi-instance idempotency (fail-open to memory map if DB mocked/unavailable)
+    try {
+        if (prisma.webhookEvent) {
+            const existing = await prisma.webhookEvent.findUnique({
+                where: { id: deliveryId },
+            });
+            if (existing) {
+                processedDeliveries.set(deliveryId, now);
+                return true;
+            }
+            await prisma.webhookEvent.create({
+                data: { id: deliveryId, event: eventName || "push" },
+            });
+        }
+    } catch {
+        // Ignore DB error in ephemeral/test environments and rely on in-memory map
+    }
+
     processedDeliveries.set(deliveryId, now);
     return false;
 }
@@ -222,7 +263,7 @@ export async function POST(req: NextRequest) {
         }
 
         // Webhook Idempotency Check: reject duplicate deliveries
-        if (deliveryId && isDuplicateDelivery(deliveryId)) {
+        if (deliveryId && await isDuplicateDelivery(deliveryId, event)) {
             return NextResponse.json({ message: "Delivery already processed", duplicate: true }, { status: 200 });
         }
 
@@ -313,9 +354,10 @@ export async function POST(req: NextRequest) {
                 if (currentSchema.length === 0) continue;
 
                 // Deterministic local sync: extract updated values from the source code
-                const updatedSchema = syncSchemaFromSource(
+                const updatedSchema = await syncSchemaFromSource(
                     decodedContent,
                     currentSchema as SchemaField[],
+                    project.targetFilePath,
                 );
 
                 // Update database

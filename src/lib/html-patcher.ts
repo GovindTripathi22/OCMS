@@ -1,9 +1,28 @@
 import * as cheerio from "cheerio";
 import type { AnyNode } from "domhandler";
 import { type ASTChange, type PatchReport } from "@/lib/ast-patcher";
+import { sanitizeCssUrlValue } from "@/lib/validation";
 
 function normalizeText(value: string): string {
     return value.split(/\s+/).filter(Boolean).join(" ").trim();
+}
+
+function parseListItems(rawValue: string): string[] {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+                return parsed.map((item) => String(item).trim()).filter(Boolean);
+            }
+        } catch {
+            // Fall through to newline splitting
+        }
+    }
+    return rawValue
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
 }
 
 function mergeHtmlInlineStyles(existingStyle: string | undefined, newStyles: Record<string, string | undefined>): string {
@@ -35,7 +54,11 @@ function mergeHtmlInlineStyles(existingStyle: string | undefined, newStyles: Rec
         .join("; ");
 }
 
-function getHtmlElementValue(el: cheerio.Cheerio<AnyNode>, type: "text" | "image" | "link" | "3d-model"): string | null {
+function getHtmlElementValue(
+    $: cheerio.CheerioAPI,
+    el: cheerio.Cheerio<AnyNode>,
+    type: ASTChange["type"]
+): string | null {
     const fieldType = type.toLowerCase();
     if (fieldType === "image") {
         const targetImg = el.is("img") ? el : el.find("img").first();
@@ -55,29 +78,70 @@ function getHtmlElementValue(el: cheerio.Cheerio<AnyNode>, type: "text" | "image
         const targetModel = el.is("model-viewer, modelviewer") ? el : el.find("model-viewer, modelviewer").first();
         return targetModel.attr("src") || null;
     }
+    if (fieldType === "list") {
+        const listItems = el.children("li");
+        if (listItems.length > 0) {
+            const values: string[] = [];
+            listItems.each((_, item) => {
+                values.push(normalizeText($(item).text()));
+            });
+            return values.join("\n");
+        }
+    }
     return el.text().trim();
+}
+
+interface HtmlTargetChoice {
+    target: cheerio.Cheerio<AnyNode> | null;
+    reason?: string;
 }
 
 function chooseHtmlTarget(
     $: cheerio.CheerioAPI,
     selector: string,
     change: ASTChange
-): cheerio.Cheerio<AnyNode> | null {
-    const candidates = $(selector);
-    if (!candidates.length) return null;
+): HtmlTargetChoice {
+    // Priority 1: Explicit data-ocms-field binding
+    if (change.fieldId) {
+        const escapedId = change.fieldId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const byField = $(`[data-ocms-field="${escapedId}"], [data-ocms-field-id="${escapedId}"]`);
+        if (byField.length === 1) {
+            return { target: byField.first() };
+        }
+    }
 
-    if (change.oldValue) {
-        const normalizedOld = normalizeText(change.oldValue);
+    const candidates = $(selector);
+    if (!candidates.length) return { target: null };
+
+    if (change.fieldId) {
         for (let i = 0; i < candidates.length; i++) {
             const el = $(candidates[i]);
-            const val = getHtmlElementValue(el, change.type);
-            if (val !== null && normalizeText(val) === normalizedOld) {
-                return el;
+            const attr = el.attr("data-ocms-field") || el.attr("data-ocms-field-id");
+            if (attr === change.fieldId) {
+                return { target: el };
             }
         }
     }
 
-    return $(candidates[0]);
+    // Priority 2: Match against oldValue
+    if (change.oldValue && change.oldValue.trim().length > 0) {
+        const normalizedOld = normalizeText(change.oldValue);
+        for (let i = 0; i < candidates.length; i++) {
+            const el = $(candidates[i]);
+            const val = getHtmlElementValue($, el, change.type);
+            if (val !== null && normalizeText(val) === normalizedOld) {
+                return { target: el };
+            }
+        }
+        // Never blindly overwrite candidates[0] when explicit oldValue is stale
+        return { target: null, reason: "stale oldValue: no candidate matched" };
+    }
+
+    if (candidates.length === 1) {
+        return { target: $(candidates[0]) };
+    }
+
+    return { target: null, reason: "ambiguous selector: multiple candidates matched" };
 }
 
 export function patchHTML(sourceCode: string, changes: ASTChange[]): string {
@@ -95,9 +159,10 @@ export function patchHTMLWithReport(sourceCode: string, changes: ASTChange[]): P
     for (const change of changes) {
         if (!change.selector || change.newValue === undefined || change.newValue === null) continue;
 
-        const target = chooseHtmlTarget($, change.selector, change);
+        const choice = chooseHtmlTarget($, change.selector, change);
+        const target = choice.target;
         if (!target || !target.length) {
-            unmatchedSelectors.add(change.selector);
+            unmatchedSelectors.add(choice.reason ? `${change.selector} (${choice.reason})` : change.selector);
             continue;
         }
 
@@ -107,6 +172,36 @@ export function patchHTMLWithReport(sourceCode: string, changes: ASTChange[]): P
 
         if (change.type === "text") {
             target.text(change.newValue);
+        } else if (change.type === "list") {
+            const existingItems = target.children("li");
+            const isListContainer = target.is("ul, ol");
+            if (existingItems.length === 0 && !isListContainer) {
+                target.text(change.newValue);
+            } else {
+                const items = parseListItems(change.newValue);
+                const template = existingItems.length > 0 ? existingItems.last().clone() : null;
+                if (items.length === 0) {
+                    existingItems.remove();
+                } else {
+                    items.forEach((itemText, idx) => {
+                        if (idx < existingItems.length) {
+                            $(existingItems[idx]).text(itemText);
+                        } else if (template) {
+                            const cloned = template.clone();
+                            cloned.text(itemText);
+                            target.append(cloned);
+                        } else {
+                            const li = $("<li></li>").text(itemText);
+                            target.append(li);
+                        }
+                    });
+                    if (existingItems.length > items.length) {
+                        for (let i = items.length; i < existingItems.length; i++) {
+                            $(existingItems[i]).remove();
+                        }
+                    }
+                }
+            }
         } else if (change.type === "image") {
             const targetImg = target.is("img") ? target : target.find("img").first();
             if (targetImg.length) {
@@ -123,7 +218,7 @@ export function patchHTMLWithReport(sourceCode: string, changes: ASTChange[]): P
                 }
             } else {
                 const stylesToApply: Record<string, string | undefined> = {
-                    backgroundImage: `url(${change.newValue})`
+                    backgroundImage: `url(${sanitizeCssUrlValue(change.newValue)})`
                 };
                 if (change.objectFit !== undefined) stylesToApply.objectFit = change.objectFit;
                 if (change.borderRadius !== undefined) stylesToApply.borderRadius = change.borderRadius;
@@ -142,26 +237,18 @@ export function patchHTMLWithReport(sourceCode: string, changes: ASTChange[]): P
             }
         } else if (change.type === "3d-model") {
             const targetModel = target.is("model-viewer, modelviewer") ? target : target.find("model-viewer, modelviewer").first();
-            if (targetModel.length) {
-                targetModel.attr("src", change.newValue);
-                if (change.alt !== undefined) targetModel.attr("alt", change.alt);
-                const stylesToApply: Record<string, string | undefined> = {};
-                if (change.objectFit !== undefined) stylesToApply.objectFit = change.objectFit;
-                if (change.borderRadius !== undefined) stylesToApply.borderRadius = change.borderRadius;
-                if (Object.keys(stylesToApply).length > 0) {
-                    const updatedStyle = mergeHtmlInlineStyles(targetModel.attr("style"), stylesToApply);
-                    targetModel.attr("style", updatedStyle);
-                }
-            } else {
-                target.attr("src", change.newValue);
-                if (change.alt !== undefined) target.attr("alt", change.alt);
-                const stylesToApply: Record<string, string | undefined> = {};
-                if (change.objectFit !== undefined) stylesToApply.objectFit = change.objectFit;
-                if (change.borderRadius !== undefined) stylesToApply.borderRadius = change.borderRadius;
-                if (Object.keys(stylesToApply).length > 0) {
-                    const updatedStyle = mergeHtmlInlineStyles(target.attr("style"), stylesToApply);
-                    target.attr("style", updatedStyle);
-                }
+            const el = targetModel.length ? targetModel : target;
+            el.attr("src", change.newValue);
+            if (change.alt !== undefined) el.attr("alt", change.alt);
+            if (change.roughness !== undefined) el.attr("roughness", String(change.roughness));
+            if (change.metalness !== undefined) el.attr("metalness", String(change.metalness));
+            if (change.textureUrl !== undefined) el.attr("texture-url", sanitizeCssUrlValue(change.textureUrl));
+            const stylesToApply: Record<string, string | undefined> = {};
+            if (change.objectFit !== undefined) stylesToApply.objectFit = change.objectFit;
+            if (change.borderRadius !== undefined) stylesToApply.borderRadius = change.borderRadius;
+            if (Object.keys(stylesToApply).length > 0) {
+                const updatedStyle = mergeHtmlInlineStyles(el.attr("style"), stylesToApply);
+                el.attr("style", updatedStyle);
             }
         }
     }

@@ -9,6 +9,16 @@ export interface SourceChange {
     alt?: unknown;
     objectFit?: unknown;
     borderRadius?: unknown;
+    roughness?: unknown;
+    metalness?: unknown;
+    textureUrl?: unknown;
+}
+
+function normalizeUnitNumber(value: unknown): number | undefined {
+    if (typeof value === "number" && Number.isFinite(value)) {
+        return Math.min(1, Math.max(0, value));
+    }
+    return undefined;
 }
 
 export function normalizeChanges(changes: SourceChange[]): ASTChange[] {
@@ -24,10 +34,23 @@ export function normalizeChanges(changes: SourceChange[]): ASTChange[] {
             newValue: change.newValue,
         };
 
+        if (typeof change.fieldId === "string" && change.fieldId.trim().length > 0) {
+            patch.fieldId = change.fieldId.trim();
+        }
         if (typeof change.oldValue === "string") patch.oldValue = change.oldValue;
         if (typeof change.alt === "string") patch.alt = change.alt;
         if (typeof change.objectFit === "string") patch.objectFit = change.objectFit;
         if (typeof change.borderRadius === "string") patch.borderRadius = change.borderRadius;
+
+        const roughness = normalizeUnitNumber(change.roughness);
+        if (roughness !== undefined) patch.roughness = roughness;
+
+        const metalness = normalizeUnitNumber(change.metalness);
+        if (metalness !== undefined) patch.metalness = metalness;
+
+        if (typeof change.textureUrl === "string" && change.textureUrl.trim().length > 0) {
+            patch.textureUrl = change.textureUrl.trim();
+        }
 
         patches.push(patch);
 
@@ -36,7 +59,8 @@ export function normalizeChanges(changes: SourceChange[]): ASTChange[] {
 }
 
 function normalizeChangeType(type: unknown): ASTChange["type"] | null {
-    if (type === "text" || type === "image" || type === "link" || type === "3d-model") return type;
-    if (type === "list") return "text";
+    if (type === "text" || type === "image" || type === "link" || type === "3d-model" || type === "list") {
+        return type;
+    }
     return null;
 }

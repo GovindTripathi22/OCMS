@@ -186,6 +186,7 @@ export async function PUT(
             roughness: f.roughness !== undefined ? Number(f.roughness) : undefined,
             metalness: f.metalness !== undefined ? Number(f.metalness) : undefined,
             textureUrl: f.textureUrl !== undefined ? String(f.textureUrl) : undefined,
+            assetId: f.assetId ? String(f.assetId).trim() : undefined,
         });
     }
 

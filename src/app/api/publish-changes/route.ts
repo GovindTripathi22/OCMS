@@ -11,6 +11,8 @@ import path from "path";
 import crypto from "crypto";
 
 import { decryptToken, getUserGitHubAccessToken } from "@/lib/crypto";
+import { validateMutationOrigin } from "@/lib/csrf";
+import { withRateLimit } from "@/lib/ratelimit";
 
 export const dynamic = "force-dynamic";
 
@@ -69,6 +71,12 @@ function atomicWriteFile(targetFilePath: string, content: string): void {
 
 export async function POST(req: NextRequest) {
     try {
+        const csrfError = validateMutationOrigin(req);
+        if (csrfError) return csrfError;
+
+        const rateLimited = await withRateLimit("publish-changes", req, { limit: 20, windowMs: 60_000 });
+        if (rateLimited) return rateLimited;
+
         // Authenticate user first
         const userId = await getAuthorizedUser();
         if (!userId) {
@@ -321,6 +329,8 @@ export async function POST(req: NextRequest) {
                 atomicWriteFile(localFilePath, patchResult.code);
                 console.log(`[Local Sync] Atomically updated: ${localFilePath}`);
 
+                await recordFieldRevisions(project.id, userId, astChanges, patchResult, null);
+
                 return patchJson({
                     success: true,
                     localSynced: true,
@@ -540,6 +550,8 @@ export async function POST(req: NextRequest) {
             ? `Changes pushed to branch "${publishBranch}". Create a Pull Request against "${targetBranch}" to trigger Vercel deployment.`
             : `Pushed directly to "${targetBranch}". Vercel is now automatically building and deploying your live site.`;
 
+        await recordFieldRevisions(project.id, userId, astChanges, patchResult, updateResult.commit.sha || null);
+
         return patchJson({
             success: true,
             localSynced,
@@ -618,6 +630,41 @@ function buildCommitMessage(
         : "";
     const base = `OCMS: Update ${report.appliedCount} field(s) in ${filePath}${fieldSummary}${unmatchedNote}`;
     return suffix ? `${base} — ${suffix}` : base;
+}
+
+async function recordFieldRevisions(
+    projectId: string,
+    userId: string,
+    changes: ASTChange[],
+    report: PatchReport,
+    commitSha: string | null
+): Promise<void> {
+    try {
+        const matched = new Set(report.matchedSelectors);
+        const rows = changes
+            .filter((c) => matched.has(c.selector))
+            .map((c) => ({
+                projectId,
+                fieldId: c.fieldId || c.selector,
+                selector: c.selector,
+                oldValue: c.oldValue ?? null,
+                newValue: c.newValue,
+                userId,
+                commitSha,
+            }));
+
+        if (rows.length === 0) return;
+
+        const fieldRevisionDelegate = (prisma as unknown as {
+            fieldRevision?: { createMany?: (args: { data: typeof rows }) => Promise<unknown> };
+        }).fieldRevision;
+
+        if (fieldRevisionDelegate?.createMany) {
+            await fieldRevisionDelegate.createMany({ data: rows });
+        }
+    } catch (err) {
+        console.warn("[Publish Audit] Could not persist FieldRevision rows:", err);
+    }
 }
 
 function patchJson(

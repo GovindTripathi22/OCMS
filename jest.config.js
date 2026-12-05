@@ -1,6 +1,6 @@
 /**
  * jest.config.js — OCMS unit test configuration
- * Uses ts-jest for TypeScript support without a separate build step.
+ * Uses ts-jest with strict TypeScript checking for both .ts and .tsx tests.
  */
 
 /** @type {import('jest').Config} */
@@ -13,9 +13,10 @@ module.exports = {
                 tsconfig: {
                     module: "commonjs",
                     moduleResolution: "node",
+                    jsx: "react-jsx",
                     esModuleInterop: true,
                     allowSyntheticDefaultImports: true,
-                    strict: false,
+                    strict: true,
                 },
             },
         ],
@@ -23,7 +24,7 @@ module.exports = {
     moduleNameMapper: {
         "^@/(.*)$": "<rootDir>/src/$1",
     },
-    testMatch: ["**/__tests__/**/*.test.ts"],
+    testMatch: ["**/__tests__/**/*.test.{ts,tsx}"],
     collectCoverageFrom: [
         "src/lib/**/*.ts",
         "src/app/api/**/*.ts",

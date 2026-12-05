@@ -27,22 +27,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    let url = "";
-    const rawUrl = req.url;
-    const urlParamIndex = rawUrl.indexOf("?url=");
-    if (urlParamIndex !== -1) {
-        let rawParam = rawUrl.substring(urlParamIndex + 5);
-        const controlParamIndex = ["&projectId=", "&scriptMode=", "&nonce="]
-            .map((param) => rawParam.indexOf(param))
-            .filter((index) => index !== -1)
-            .sort((a, b) => a - b)[0];
-        if (controlParamIndex !== undefined) {
-            rawParam = rawParam.substring(0, controlParamIndex);
-        }
-        url = decodeURIComponent(rawParam);
-    } else {
-        url = req.nextUrl.searchParams.get("url") || "";
-    }
+    let url = (req.nextUrl.searchParams.get("url") || "").trim();
 
     if (url) {
         url = url.replace(/&amp;/g, "&");

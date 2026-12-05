@@ -91,6 +91,18 @@ export async function GET() {
         warnings.push("NEXTAUTH_URL");
     }
 
+    const encryptionKey = cleanEnv(process.env.ENCRYPTION_KEY);
+    const encryptionKeyConfigured = Boolean(
+        (encryptionKey && !AUTH_SECRET_PLACEHOLDERS.includes(encryptionKey.toLowerCase()) && !hasAsterisks(encryptionKey)) ||
+        (authSecret && !AUTH_SECRET_PLACEHOLDERS.includes(authSecret.toLowerCase()) && !hasAsterisks(authSecret))
+    );
+
+    if (isProd && !encryptionKey) {
+        missing.push("ENCRYPTION_KEY");
+    } else if (encryptionKey && (AUTH_SECRET_PLACEHOLDERS.includes(encryptionKey.toLowerCase()) || hasAsterisks(encryptionKey))) {
+        warnings.push("ENCRYPTION_KEY");
+    }
+
     const host = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || "ocms-one.vercel.app";
     const resolvedOrigin = nextauthUrl || (host ? (host.startsWith("http") ? host : `https://${host}`) : "http://localhost:3000");
 
@@ -110,6 +122,7 @@ export async function GET() {
         isGuestMode: guestModeAllowed,
         isProduction: isProd,
         githubConfigured,
+        encryptionKeyConfigured,
         secretHasAsterisks,
         clientIdHasAsterisks,
         callbackUrl: `${resolvedOrigin.replace(/\/+$/, "")}/api/auth/callback/github`,

@@ -12,6 +12,7 @@ export interface SchemaField {
     roughness?: number;
     metalness?: number;
     textureUrl?: string;
+    assetId?: string;
     sourceBinding?: string;
 }
 

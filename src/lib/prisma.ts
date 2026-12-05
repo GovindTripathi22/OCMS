@@ -1,34 +1,6 @@
 // Importing the standard PrismaClient (not the edge or adapter version)
 // Fixes: PrismaClientConstructorValidationError: Using engine type "client" requires either "adapter" or "accelerateUrl"
 import { PrismaClient } from "@prisma/client";
-import fs from "fs";
-import path from "path";
-
-// On Vercel serverless, the deployment filesystem is read-only.
-// If using local SQLite, copy the pre-seeded SQLite database to /tmp so writes succeed.
-if (process.env.VERCEL) {
-    try {
-        const currentUrl = process.env.DATABASE_URL || "file:./dev.db";
-        if (currentUrl.startsWith("file:")) {
-            const tmpDbPath = path.join("/tmp", "dev.db");
-            if (!fs.existsSync(tmpDbPath)) {
-                const candidates = [
-                    path.join(process.cwd(), "prisma", "dev.db"),
-                    path.join(process.cwd(), "dev.db"),
-                ];
-                for (const src of candidates) {
-                    if (fs.existsSync(src)) {
-                        fs.copyFileSync(src, tmpDbPath);
-                        break;
-                    }
-                }
-            }
-            process.env.DATABASE_URL = `file:${tmpDbPath}`;
-        }
-    } catch (err) {
-        console.warn("[Prisma] Vercel writable SQLite preparation notice:", err);
-    }
-}
 
 if (!process.env.DATABASE_URL) {
     process.env.DATABASE_URL = "file:./prisma/dev.db";
@@ -137,6 +109,25 @@ CREATE TABLE IF NOT EXISTS "WebhookEvent" (
     "event" TEXT NOT NULL,
     "processedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS "FieldRevision" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "projectId" TEXT NOT NULL,
+    "fieldId" TEXT NOT NULL,
+    "selector" TEXT NOT NULL,
+    "oldValue" TEXT,
+    "newValue" TEXT NOT NULL,
+    "userId" TEXT NOT NULL,
+    "commitSha" TEXT,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "FieldRevision_projectId_fkey" FOREIGN KEY ("projectId") REFERENCES "Project" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT "FieldRevision_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE TABLE IF NOT EXISTS "RateLimitBucket" (
+    "key" TEXT NOT NULL PRIMARY KEY,
+    "count" INTEGER NOT NULL DEFAULT 1,
+    "resetAt" DATETIME NOT NULL,
+    "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS "_SceneGraphAssets" (
     "A" TEXT NOT NULL,
     "B" TEXT NOT NULL,
@@ -145,6 +136,7 @@ CREATE TABLE IF NOT EXISTS "_SceneGraphAssets" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "Account_provider_providerAccountId_key" ON "Account"("provider", "providerAccountId");
 CREATE INDEX IF NOT EXISTS "Account_userId_idx" ON "Account"("userId");
+CREATE INDEX IF NOT EXISTS "Account_userId_provider_idx" ON "Account"("userId", "provider");
 CREATE UNIQUE INDEX IF NOT EXISTS "Session_sessionToken_key" ON "Session"("sessionToken");
 CREATE INDEX IF NOT EXISTS "Session_userId_idx" ON "Session"("userId");
 CREATE UNIQUE INDEX IF NOT EXISTS "VerificationToken_token_key" ON "VerificationToken"("token");
@@ -153,13 +145,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email");
 CREATE INDEX IF NOT EXISTS "Project_userId_idx" ON "Project"("userId");
 CREATE INDEX IF NOT EXISTS "Asset3D_projectId_idx" ON "Asset3D"("projectId");
 CREATE INDEX IF NOT EXISTS "ModelVariant_assetId_idx" ON "ModelVariant"("assetId");
+CREATE INDEX IF NOT EXISTS "WebhookEvent_processedAt_idx" ON "WebhookEvent"("processedAt");
+CREATE INDEX IF NOT EXISTS "FieldRevision_projectId_createdAt_idx" ON "FieldRevision"("projectId", "createdAt");
+CREATE INDEX IF NOT EXISTS "FieldRevision_fieldId_idx" ON "FieldRevision"("fieldId");
+CREATE INDEX IF NOT EXISTS "FieldRevision_userId_idx" ON "FieldRevision"("userId");
+CREATE INDEX IF NOT EXISTS "RateLimitBucket_resetAt_idx" ON "RateLimitBucket"("resetAt");
 `;
 
 let isDbInitialized = false;
 let dbInitPromise: Promise<void> | null = null;
 
 export async function ensureDatabaseTables(): Promise<void> {
-    if (isDbInitialized) return;
+    if (isDbInitialized || process.env.NODE_ENV === "test") return;
+    // PostgreSQL deployments manage schema exclusively via `prisma migrate deploy`
+    const dbUrl = process.env.DATABASE_URL || "";
+    if (dbUrl.startsWith("postgres://") || dbUrl.startsWith("postgresql://")) {
+        isDbInitialized = true;
+        return;
+    }
     if (dbInitPromise) return dbInitPromise;
 
     dbInitPromise = (async () => {

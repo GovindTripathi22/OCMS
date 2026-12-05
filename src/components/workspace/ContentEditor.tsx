@@ -28,7 +28,7 @@ interface ContentEditorProps {
     initialSchema?: SchemaField[];
     onFieldChange: (fieldId: string, newValue: string) => void;
     onFieldUpdate?: (fieldId: string, updates: Partial<SchemaField>) => void;
-    onModelInjected: (targetFieldId: string, modelPath: string) => void;
+    onModelInjected: (targetFieldId: string, modelPath: string, assetId?: string) => void;
     githubOwner?: string;
     githubRepo?: string;
     githubBranch?: string;
@@ -40,6 +40,8 @@ interface ContentEditorProps {
     onSchemaReplace?: (newSchema: SchemaField[]) => void;
     broadcastGhostEvent?: (type: "AI_EDIT_START" | "AI_EDIT_END", selector?: string, text?: string) => void;
     previewMessageNonce?: string;
+    previewScriptMode?: "static" | "dynamic";
+    iframeRef?: React.RefObject<HTMLIFrameElement>;
     previewUrl?: string;
     isScanning?: boolean;
     onScanPage?: (fetchFromServer?: boolean) => void;
@@ -73,6 +75,7 @@ const SYNCED_FIELD_PROPERTIES: (keyof SchemaField)[] = [
     "roughness",
     "metalness",
     "textureUrl",
+    "assetId",
 ];
 
 interface SpeechRecognitionResultLike {
@@ -269,6 +272,8 @@ export default function ContentEditor({
     onSchemaReplace,
     broadcastGhostEvent,
     previewMessageNonce,
+    previewScriptMode = "static",
+    iframeRef,
     previewUrl,
     isScanning = false,
     onScanPage,
@@ -470,8 +475,10 @@ export default function ContentEditor({
     const [copiedColor, setCopiedColor] = useState<string | null>(null);
 
     // Build validation state
-    const [buildStatus, setBuildStatus] = useState<"unknown" | "checking" | "valid" | "invalid">("unknown");
+    const [buildStatus, setBuildStatus] = useState<"unknown" | "checking" | "valid" | "syntax-only" | "invalid">("unknown");
+    const [buildStatusLabel, setBuildStatusLabel] = useState<string>("");
     const [buildErrors, setBuildErrors] = useState<string[]>([]);
+    const [publishConflict, setPublishConflict] = useState<string | null>(null);
 
     // 3D Material Editor States
     const [roughness, setRoughness] = useState(0.5);
@@ -480,7 +487,8 @@ export default function ContentEditor({
     const [textureApplyStatus, setTextureApplyStatus] = useState<"idle" | "checking" | "success" | "error">("idle");
 
     useEffect(() => {
-        const iframe = document.querySelector('iframe');
+        if (previewScriptMode !== "static") return;
+        const iframe = iframeRef?.current;
         if (iframe?.contentWindow) {
             iframe.contentWindow.postMessage({
                 source: "ocms-material-update",
@@ -488,9 +496,9 @@ export default function ContentEditor({
                 metalness,
                 textureUrl,
                 nonce: previewMessageNonce,
-            }, "*");
+            }, window.location.origin);
         }
-    }, [roughness, metalness, textureUrl, previewMessageNonce]);
+    }, [roughness, metalness, textureUrl, previewMessageNonce, previewScriptMode, iframeRef]);
 
 
 
@@ -503,13 +511,18 @@ export default function ContentEditor({
             return;
         }
 
+        const resolvedAssetId =
+            modelField.assetId ||
+            modelField.value?.match(/\/models\/([^/]+)\//)?.[1] ||
+            modelField.id;
+
         setTextureApplyStatus("checking");
         try {
             const res = await fetch("/api/variants", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                    assetId: modelField.id,
+                    assetId: resolvedAssetId,
                     variantName: `Variant-${Date.now()}`,
                     textureUrl: textureUrl,
                     materialProperties: {
@@ -561,28 +574,40 @@ export default function ContentEditor({
             return;
         }
 
-        // ── Build Validation Gate ──
+        // ── Target Repo CI / Syntax Check ──
         setSyncStatus("syncing");
         setErrorMessage("");
         setWarningMessage("");
+        setPublishConflict(null);
         setBuildStatus("checking");
+        setBuildStatusLabel("Checking target repository CI...");
         try {
-            const buildRes = await fetch("/api/validate-build");
+            const checkParams = new URLSearchParams();
+            if (githubOwner) checkParams.set("owner", githubOwner);
+            if (githubRepo) checkParams.set("repo", githubRepo);
+            if (githubBranch) checkParams.set("ref", githubBranch);
+            const buildRes = await fetch(`/api/validate-build?${checkParams.toString()}`);
             const buildData = await buildRes.json();
             if (!buildData.valid) {
                 setBuildStatus("invalid");
+                setBuildStatusLabel(buildData.label || "Target CI failed");
                 setBuildErrors(buildData.errors || []);
-                setErrorMessage(`Build has ${buildData.errorCount} TypeScript error(s). Fix them before pushing.`);
+                setErrorMessage(`Target repository CI failed (${buildData.errorCount} failing check(s)). Resolve before pushing.`);
                 setSyncStatus("error");
                 setTimeout(() => setSyncStatus("idle"), 8000);
                 return;
             }
-            setBuildStatus("valid");
+            if (buildData.status === "PASS") {
+                setBuildStatus("valid");
+                setBuildStatusLabel(buildData.label || "Target CI passed");
+            } else {
+                setBuildStatus("syntax-only");
+                setBuildStatusLabel(buildData.label || "Syntax validated, CI not run");
+            }
             setBuildErrors([]);
         } catch {
-            // If build check fails, allow the push (non-blocking fallback)
-            setBuildStatus("unknown");
-            console.warn("Build validation check failed, proceeding anyway...");
+            setBuildStatus("syntax-only");
+            setBuildStatusLabel("Syntax validated, CI not run");
         }
 
         // Log the summary for debugging — UI shows status via syncStatus states
@@ -635,6 +660,15 @@ export default function ContentEditor({
                 }),
             });
             const data = await res.json();
+            if (res.status === 409 || data.conflicts) {
+                const conflictMsg =
+                    data.error ||
+                    "Someone else modified this file on GitHub since you last loaded it. Reload the workspace to pull the latest version before publishing.";
+                setPublishConflict(conflictMsg);
+                setErrorMessage(conflictMsg);
+                setSyncStatus("error");
+                return;
+            }
             if (!res.ok) throw new Error(data.message || data.error || "Unknown error");
             setSyncStatus("success");
             setLastSyncResult({
@@ -932,17 +966,23 @@ export default function ContentEditor({
                         <span className="relative inline-flex rounded-full h-3 w-3 bg-[var(--ocms-green)] border border-black shadow-[1px_1px_0px_#000]"></span>
                     </div>
                     <h2 className="text-sm font-black text-black tracking-tight uppercase font-sans">OCMS Editor</h2>
-                    {/* Build Status Indicator */}
+                    {/* Build / CI Status Indicator */}
                     {buildStatus !== "unknown" && (
-                        <span className={`text-[8px] font-extrabold uppercase tracking-widest px-2 py-0.5 rounded-[4px] border-2 border-black shadow-[1px_1px_0px_#000] flex items-center gap-1 ${
-                            buildStatus === "valid" ? "bg-[var(--ocms-green)] text-black" :
-                            buildStatus === "invalid" ? "bg-[var(--ocms-orange)] text-white" :
-                            "bg-[var(--ocms-yellow)] text-black animate-pulse"
-                        }`}>
-                            {buildStatus === "valid" ? <ShieldCheck className="w-2.5 h-2.5" /> :
+                        <span
+                            title={buildStatusLabel || undefined}
+                            className={`text-[8px] font-extrabold uppercase tracking-widest px-2 py-0.5 rounded-[4px] border-2 border-black shadow-[1px_1px_0px_#000] flex items-center gap-1 ${
+                                buildStatus === "valid" ? "bg-[var(--ocms-green)] text-black" :
+                                buildStatus === "syntax-only" ? "bg-[var(--ocms-blue)] text-black" :
+                                buildStatus === "invalid" ? "bg-[var(--ocms-orange)] text-white" :
+                                "bg-[var(--ocms-yellow)] text-black animate-pulse"
+                            }`}
+                        >
+                            {buildStatus === "valid" || buildStatus === "syntax-only" ? <ShieldCheck className="w-2.5 h-2.5" /> :
                              buildStatus === "invalid" ? <ShieldAlert className="w-2.5 h-2.5" /> :
                              <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-                            {buildStatus === "checking" ? "TSC" : buildStatus === "valid" ? "OK" : "ERR"}
+                            {buildStatus === "checking" ? "CI..." :
+                             buildStatus === "valid" ? "CI OK" :
+                             buildStatus === "syntax-only" ? "SYNTAX" : "CI ERR"}
                         </span>
                     )}
                     <span className="ml-auto text-[9px] font-extrabold uppercase text-black bg-[var(--ocms-yellow)] border-2 border-black px-2.5 py-0.5 rounded-[4px] tracking-widest font-[family-name:var(--font-jetbrains-mono)] shadow-[2px_2px_0px_#000]">
@@ -1771,7 +1811,38 @@ export default function ContentEditor({
                         </div>
                     </div>
                 )}
-                {syncStatus === "error" && errorMessage && (
+                {publishConflict && (
+                    <div
+                        role="alert"
+                        className="bg-amber-50 border-[3px] border-black rounded-md p-3 shadow-[3px_3px_0px_#000] space-y-2 animate-slide-up"
+                    >
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-[10px] font-black uppercase text-black">
+                                <ShieldAlert className="w-3.5 h-3.5 text-black shrink-0" />
+                                File Changed Remotely (409 Conflict)
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => setPublishConflict(null)}
+                                className="text-slate-600 hover:text-black font-black text-xs px-1"
+                                aria-label="Dismiss conflict notice"
+                            >
+                                ✕
+                            </button>
+                        </div>
+                        <p className="text-[10px] font-bold text-slate-800 leading-snug">
+                            {publishConflict}
+                        </p>
+                        <button
+                            type="button"
+                            onClick={() => window.location.reload()}
+                            className="w-full py-1.5 bg-black text-white text-[10px] font-black uppercase rounded hover:bg-slate-800 transition-colors"
+                        >
+                            Reload Workspace
+                        </button>
+                    </div>
+                )}
+                {syncStatus === "error" && errorMessage && !publishConflict && (
                     <div className="flex items-center gap-2 text-[9px] text-black font-[family-name:var(--font-jetbrains-mono)] bg-[var(--ocms-orange)] border-[3px] border-black rounded-md px-3 py-2.5 shadow-[3px_3px_0px_#000] animate-slide-up font-bold">
                         <AlertCircle className="w-4 h-4 shrink-0 text-black" />
                         <span className="truncate">{errorMessage}</span>

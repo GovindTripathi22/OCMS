@@ -43,10 +43,14 @@ const SAFE_TAGS = new Set([
 ]);
 
 import { requireAuthenticatedUser } from "@/lib/auth-guards";
+import { validateMutationOrigin } from "@/lib/csrf";
 import { createErrorResponse, parseJsonSafely, validateHttpUrl } from "@/lib/validation";
 
 export async function POST(req: NextRequest) {
     try {
+        const csrfError = validateMutationOrigin(req);
+        if (csrfError) return csrfError;
+
         const rateLimited = await withRateLimit("steal-component", req, { limit: 20, windowMs: 60_000 });
         if (rateLimited) return rateLimited;
 

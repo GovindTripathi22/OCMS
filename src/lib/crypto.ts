@@ -16,9 +16,6 @@ function getEncryptionKey(): Buffer {
     }
     if (!secret || secret === "") {
         if (process.env.NODE_ENV === "production") {
-            if (process.env.VERCEL) {
-                return crypto.createHash("sha256").update(process.env.VERCEL_GIT_COMMIT_SHA || "ocms_vercel_encryption_fallback_32b!").digest();
-            }
             throw new Error(
                 "[OCMS Crypto Security] FATAL: ENCRYPTION_KEY or AUTH_SECRET must be configured in production."
             );

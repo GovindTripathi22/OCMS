@@ -6,7 +6,7 @@ import { Box, Upload, Loader2, CheckCircle } from "lucide-react";
 interface ModelDropzoneProps {
     projectId: string;
     targetFieldId: string;
-    onModelInjected: (targetFieldId: string, modelPath: string) => void;
+    onModelInjected: (targetFieldId: string, modelPath: string, assetId?: string) => void;
 }
 
 type UploadState = "idle" | "dragging" | "uploading" | "done" | "error";
@@ -55,9 +55,9 @@ export default function ModelDropzone({
                     throw new Error(data.message || data.error || "Upload failed");
                 }
 
-                const { path } = await res.json();
+                const { id, path } = await res.json();
                 setState("done");
-                onModelInjected(targetFieldId, path);
+                onModelInjected(targetFieldId, path, id);
             } catch (err) {
                 setState("error");
                 setErrorMsg(err instanceof Error ? err.message : "Upload failed");
